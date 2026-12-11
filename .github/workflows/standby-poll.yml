@@ -1,0 +1,89 @@
+# standby/poller.yml — 热备采集调度器(GitHub Actions)
+#
+# 放置于【公共】调度仓库 .github/workflows/poller.yml(公共仓 = 无限 Actions 分钟)。
+# 每轮 cron 触发后在本 job 内值守循环 20 拍 × 15s(Actions 启动延迟不影响拍间隔,
+# 每轮覆盖自己的 5 分钟窗口);轮询结果打成一个 tar.gz 用 git push 提交到【私有】数据仓库。
+# 整轮被跳过 = 该 5 分钟缺口,run 历史即覆盖日志(标准 §12.2)。
+#
+# 需要的 Secrets(调度仓库 Settings → Secrets and variables → Actions):
+#   WORKER_URL      CF Worker 地址,如 https://balls-poll.53129661.workers.dev
+#   POLL_TOKEN      与 Worker 的 POLL_TOKEN secret 相同的口令
+#   DATA_REPO       私有数据仓库,如 devilardis/balls-standby-data
+#   DATA_REPO_TOKEN 有该私有仓库 contents:write 的 fine-grained token
+# 可选(二期,www 比分时间线断档补全;不加该 Secret 则行为与一期完全一致):
+#   SCORE_POLL      设为 "1" 启用:每轮在值守循环外加一拍 /pollscore(www 列表页,
+#                   ≈250KB gzip),打包进同一 tar.gz 的 scores/ 前缀。
+#                   频率=5 分钟一拍(0.003 req/s,风控下限 60s 的 12 倍余量,§6.1 合规)。
+name: standby-poll
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: standby-poll
+  cancel-in-progress: false
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: duty cycle (20 polls x 15s)
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          POLL_TOKEN: ${{ secrets.POLL_TOKEN }}
+          SCORE_POLL: ${{ secrets.SCORE_POLL }}
+        run: |
+          mkdir -p out
+          ok=0
+          for i in $(seq 1 20); do
+            ts=$(date -u +%Y%m%dT%H%M%SZ)
+            if curl -sS -f -m 20 -H "x-poll-token: $POLL_TOKEN" \
+                 -o "out/${ts}.json.gz" "$WORKER_URL/poll"; then
+              ok=$((ok+1))
+            else
+              echo "poll $i failed"
+            fi
+            [ "$i" -lt 20 ] && sleep 15
+          done
+          echo "ok polls: $ok/20"
+          [ "$ok" -eq 0 ] && { echo "all polls failed"; exit 1; }
+          if [ "${SCORE_POLL:-0}" = "1" ]; then
+            ts=$(date -u +%Y%m%dT%H%M%SZ)
+            mkdir -p out/scores
+            if curl -sS -f -m 40 -H "x-poll-token: $POLL_TOKEN" \
+                 -o "out/scores/score-${ts}.html.gz" "$WORKER_URL/pollscore"; then
+              echo "score poll ok"
+            else
+              echo "score poll failed (non-fatal; worker 未部署 /pollscore 或源站抖动)"
+            fi
+          fi
+          mkdir -p drop
+          tar czf "drop/poll-$(date -u +%Y%m%dT%H%M%SZ).tar.gz" -C out .
+          ls -la drop
+      - name: commit to data repo (git push)
+        env:
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          F=$(ls drop/*.tar.gz | head -1)
+          NAME=$(basename "$F")
+          DAY=$(echo "$NAME" | cut -d- -f2 | cut -c1-8)
+          mkdir datarepo
+          cd datarepo
+          git init -q -b main
+          git config user.email "balls-standby@local"
+          git config user.name "balls-standby"
+          git remote add origin "https://x-access-token:${DATA_REPO_TOKEN}@github.com/${DATA_REPO}.git"
+          git fetch -q origin main || echo "empty repo, first commit"
+          if git rev-parse -q --verify FETCH_HEAD > /dev/null 2>&1; then
+            git reset -q --hard FETCH_HEAD
+          fi
+          mkdir -p "data/$DAY"
+          cp "../$F" "data/$DAY/$NAME"
+          git add data
+          git commit -qm "poll $NAME"
+          git push -q origin main:main
+          echo "committed data/$DAY/$NAME"
