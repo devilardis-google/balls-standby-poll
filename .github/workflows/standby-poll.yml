@@ -8,7 +8,7 @@
 # 需要的 Secrets(调度仓库 Settings → Secrets and variables → Actions):
 #   WORKER_URL      CF Worker 地址,如 https://balls-poll.53129661.workers.dev
 #   POLL_TOKEN      与 Worker 的 POLL_TOKEN secret 相同的口令
-#   DATA_REPO       私有数据仓库,如 devilardis/balls-standby-data
+#   DATA_REPO       私有数据仓库,如 devilardis-google/balls-standby-data
 #   DATA_REPO_TOKEN 有该私有仓库 contents:write 的 fine-grained token
 # 可选(二期,www 比分时间线断档补全;不加该 Secret 则行为与一期完全一致):
 #   SCORE_POLL      设为 "1" 启用:每轮在值守循环外加一拍 /pollscore(www 列表页,
